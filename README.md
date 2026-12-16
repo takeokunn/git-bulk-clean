@@ -8,8 +8,8 @@
 
 ---
 
-If you manage dozens (or hundreds) of Git repositories locally — especially via [ghq](https://github.com/x-motemen/ghq) — they slowly accumulate stale remote-tracking branches, loose objects, oversized reflogs, and orphaned worktrees.
-`git-bulk-clean` automatically traverses every repository and runs the full git housekeeping pipeline in parallel, keeping your local clones lean and fast.
+If you manage dozens (or hundreds) of Git repositories locally — especially via [ghq](https://github.com/x-motemen/ghq) — they slowly accumulate stale remote-tracking branches, loose objects, oversized reflogs, and orphaned worktrees or jj workspaces.
+`git-bulk-clean` automatically traverses every repository and runs the full Git housekeeping pipeline in parallel, keeping your local clones lean and fast.
 
 ## Contents
 
@@ -110,7 +110,8 @@ main thread
        └─ clean_repo()
             phase_fetch         git fetch --all --prune  (+ --prune-tags if MAINTENANCE_PRUNE_TAGS)
             phase_refs          pack-refs / worktree prune / reflog expire / rerere gc / notes prune
-            phase_worktrees     worktree remove -- <stale>  (if MAINTENANCE_PRUNE_WORKTREES)
+            worktree phase      Git worktree removal / jj workspace forget + directory removal
+                                (one global pass when MAINTENANCE_PRUNE_WORKTREES=true)
             phase_branches      branch -d -- <merged>  (if MAINTENANCE_PRUNE_BRANCHES, non-bare)
             phase_objects       loose-objects / incremental-repack / gc
             phase_indices       commit-graph
@@ -132,7 +133,7 @@ Each repository runs through these phases in order. All phases are attempted eve
 | 1 | `git fetch --all --prune` (`--prune-tags` added when `MAINTENANCE_PRUNE_TAGS=true`; credential helpers only when `MAINTENANCE_CREDENTIAL_HELPERS=true`) | always |
 | 2 | `git pack-refs --all` | always |
 | 3 | `git worktree prune` | non-bare |
-| 4 | `git worktree remove -- <stale>` | `MAINTENANCE_PRUNE_WORKTREES=true` (merged into mainline, or idle 3+ days; see [Worktree pruning](#worktree-pruning)) |
+| 4 | `git worktree remove -- <stale>` or `jj workspace forget <name>` followed by directory removal | `MAINTENANCE_PRUNE_WORKTREES=true` (see [Worktree pruning](#worktree-pruning)) |
 | 5 | `git reflog expire --expire=<REFLOG_EXPIRE> --all` | always |
 | 6 | `git rerere gc` | always |
 | 7 | `git notes prune` | always |
@@ -148,27 +149,67 @@ Each repository runs through these phases in order. All phases are attempted eve
 
 ### Worktree pruning
 
-With `MAINTENANCE_PRUNE_WORKTREES=true`, a linked worktree is stale when its
-HEAD is merged into the mainline or its last commit is more than three days
-old. A stale worktree is removed only when all of these hold:
+With `MAINTENANCE_PRUNE_WORKTREES=true`, git-bulk-clean discovers linked Git
+worktrees and jj workspaces, evaluates every additional checkout (Git
+worktrees that are merged into the mainline or idle for more than three days,
+and all jj workspaces other than `default` and the main workspace), and
+rechecks each target immediately before a removal. Default is off; when it is
+off, jj is never invoked.
 
-- Its admin files `gitdir` (written on creation), `HEAD`, and `index`
-  (rewritten by checkout, commit, status, and add) are all older than three
-  days. A worktree created at the mainline tip is merged from the start, so
-  this keeps a new worktree until it has been left alone.
-- No running process of the invoking user has its working directory inside it. Processes are
-  listed from `/proc` on Linux and with `/usr/sbin/lsof` on macOS; when they
-  cannot be listed, no worktree is removed and the repository is counted as
-  failed.
-- Its HEAD is contained in a branch, remote-tracking ref, or tag. Commits
-  reachable only from a detached HEAD would otherwise be deleted by the
-  reflog and gc phases that follow.
-- It is not locked (`git worktree lock`) and not checked out to a branch in
-  `MAINTENANCE_PROTECTED_BRANCHES`.
+A Git worktree is removed only when:
 
-`--force` is never passed, so git itself refuses a worktree with modified or
-untracked files. Every removal is logged with its reason, and so is every
-stale worktree kept because it is in use or unreferenced.
+- Its HEAD is reachable from a configured remote-tracking ref
+  (`refs/remotes/<configured-remote>/`). Local branches and tags are not
+  publication evidence, and a fetch failure or unknown fetch state holds
+  removals for that repository.
+- Its admin files `gitdir`, `HEAD`, and `index`, and every real file and
+  directory in the worktree, are more than three days old. Missing timestamps
+  and future timestamps hold the target.
+- No running process of the invoking user has its working directory inside it.
+  Processes are listed from `/proc` on Linux and with `/usr/sbin/lsof` on
+  macOS; when they cannot be listed, no worktree is removed.
+- It is not locked, not the primary worktree, and not checked out to a
+  protected branch or the mainline. `git status --porcelain=v1 -z
+  --untracked-files=all --ignored=matching` reports no changed, untracked, or
+  ignored entries, and no unverifiable filter configuration is present.
+  Tracked paths must also have only the ordinary `H` tag in
+  `git ls-files -v -z`: assume-unchanged, skip-worktree, malformed, or
+  unreadable index listings hold the worktree because status cannot verify
+  those paths.
+
+jj workspaces are discovered from configured paths, ghq, detected Git
+worktrees, and `.worktrees/` directories below ghq roots. The current jj
+operation is pinned (with a single operation head) and all checks use that
+operation. Workspaces outside the configured paths or ghq roots (unless
+nested under their managing repository) are kept as out of scope. A workspace
+is removed only when:
+
+- Its target commit is contained in `::remote_bookmarks()` (remote bookmarks
+  are the only publication evidence; local bookmarks, tags, and `@git` do not
+  count), or it is the single empty working-copy commit on a published parent
+  with no description, conflicts, or explicit refs.
+- Its jj admin files (`repo`, `working_copy/checkout`,
+  `working_copy/tree_state`, `working_copy/type`) and every real file and
+  directory are more than three days old, it is not locked, not `default` or
+  the main workspace, no process is using it, and the saved tree matches the
+  real tree exactly (paths, file contents, executable bits, symlink targets,
+  and no extra files or directories). The comparison reads jj's Git backend;
+  conflicts, submodules, unreadable entries, and unsupported file types hold.
+- The workspace is registered uniquely, reverse lookup and the
+  current-workspace-root check agree, and a jj+Git overlap has matching
+  `jj git root` and Git common directories.
+
+Removal is never forced. Git-only targets use `git worktree remove -- <path>`;
+jj and overlapping targets use `jj workspace forget <name>` once, then verify
+the original registration name is gone, no other workspace references the
+target path or its device/inode, the shared repository identity is unchanged,
+and the identity, working directory, files, and any remaining Git lock still
+match before deleting the directory. A failed or unknown forget leaves the
+directory in place and as a manual-check state; a partial removal is reported
+as such. Directory inspection errors are reported as unknown, never as
+absent. A dry run prints the plan and summary without changing operations,
+registrations, or files; its summary splits the planned total into
+`planned_git`, `planned_jj`, and `planned_overlap`.
 
 > **Why run `loose-objects` and `incremental-repack` before `gc`?**
 > `git gc --auto` only triggers when internal thresholds are exceeded.
@@ -181,11 +222,11 @@ stale worktree kept because it is in use or unreferenced.
 
 ### Cargo (from the current release tag)
 
-This project is not published on crates.io. Install the current `v0.7.0`
+This project is not published on crates.io. Install the current `v0.8.0`
 source tag directly from GitHub:
 
 ```sh
-cargo install --git https://github.com/takeokunn/git-bulk-clean --tag v0.7.0 --locked
+cargo install --git https://github.com/takeokunn/git-bulk-clean --tag v0.8.0 --locked
 ```
 
 ### Nix — one-off run
@@ -224,7 +265,7 @@ All repository discovery and tuning is done via environment variables — there 
 |------|-------------|
 | _(none)_ | One-shot: clean every discovered repository and exit |
 | `--daemon` | Loop forever, sleeping `MAINTENANCE_INTERVAL` seconds between cycles |
-| `--dry-run` | Print repository-changing Git commands without running them; read-only repository, mainline, worktree, and LFS detection still runs |
+| `--dry-run` | Print repository-changing commands without running them; read-only repository, mainline, worktree, jj, and LFS detection still runs |
 | `--list` | Print all discovered repositories (`norm` / `bare`) and exit |
 | `--generate-completions SHELL` | Print the completion script for `bash`, `zsh`, or `fish` and exit |
 | `-V`, `--version` | Print version and exit |
@@ -358,7 +399,7 @@ All configuration is via environment variables — no config file required.
 | `MAINTENANCE_SKIP_LFS` | `false` | `true` → skip `git lfs prune` even if LFS is configured |
 | `MAINTENANCE_PRUNE_TAGS` | `false` | `true` → `git fetch --prune-tags`: deletes local tags missing from the remote (**including unpushed tags**) |
 | `MAINTENANCE_PRUNE_BRANCHES` | `false` | `true` → delete local branches merged into the mainline (non-bare only) |
-| `MAINTENANCE_PRUNE_WORKTREES` | `false` | `true` → delete worktree directories merged into the mainline, or idle for 3+ days, that are not in use ([Worktree pruning](#worktree-pruning)) |
+| `MAINTENANCE_PRUNE_WORKTREES` | `false` | `true` → delete safe stale Git worktrees and jj workspaces; never locked, in-use, unpublished, dirty, or unverified targets ([Worktree pruning](#worktree-pruning)) |
 | `MAINTENANCE_PROTECTED_BRANCHES` | _(empty)_ | Comma-separated branch names to never delete (mainline is always protected); also skips worktrees checked out to a protected branch |
 | `MAINTENANCE_CREDENTIAL_HELPERS` | `false` | `true` → `git fetch` and `git lfs prune` use the credential helpers from git config, so authenticated HTTPS remotes work unattended. Off: every helper is reset and such remotes fail to fetch |
 
@@ -369,8 +410,9 @@ Paths listed in `MAINTENANCE_REPOS` that do not exist or are not git repositorie
 Run `git-bulk-clean` only on repositories that the current operating-system
 user owns and manages, and whose Git configuration and hooks are trusted.
 Repository discovery is not a security scanner or sandbox. Do not include a
-repository whose `.git` directory, configuration, objects, worktrees, or helper
-programs can be modified by another user or by untrusted automation. In
+repository whose `.git` or `.jj` directory, configuration, objects, worktrees,
+jj workspaces, or helper programs can be modified by another user or by
+untrusted automation. In
 particular, avoid shared or other-user-writable repositories and repositories
 that configure arbitrary credential, transport, filter, diff, or LFS helpers.
 Credential helpers are reset on every maintenance command unless
@@ -380,14 +422,18 @@ a helper value beginning with `!` is executed as a shell command, so turn it
 on only for repositories whose configuration you control.
 
 Maintenance changes repository metadata and may permanently remove reflog
-entries, unreachable objects, stale worktree metadata, LFS cache objects, local
-tags when tag pruning is enabled, and merged local branches when branch pruning
-is enabled. Keep independent backups of irreplaceable work and inspect both
-`--list` and `--dry-run` before the first changing run. Dry-run prevents the
-maintenance commands from changing repositories, but it still invokes Git for
-read-only repository, mainline, worktree, and LFS detection, lists process
-working directories when a worktree is a removal candidate, and checks the
-filesystem for submodule metadata.
+entries, unreachable objects, stale worktree metadata, jj workspace
+registrations, LFS cache objects, local tags when tag pruning is enabled, and
+merged local branches when branch pruning is enabled. With
+`MAINTENANCE_PRUNE_WORKTREES=true`, deletion uses Git's no-force worktree
+removal for Git-only targets and `jj workspace forget` followed by directory
+removal for jj targets; an interrupted removal can leave a directory without
+its registration and requires manual recovery. Keep independent backups of
+irreplaceable work and inspect both `--list` and `--dry-run` before the first
+changing run. Dry-run prevents mutating commands from changing repositories,
+but it still invokes Git and jj for read-only repository, mainline, worktree,
+and LFS detection, lists process working directories when a worktree is a
+removal candidate, and checks the filesystem for submodule metadata.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and the supported
 security scope.
@@ -466,7 +512,7 @@ launchd agent through Home Manager.
 | `skipLfs` | `bool` | `false` | Skip `git lfs prune` |
 | `pruneTags` | `bool` | `false` | Delete local tags missing from the remote (removes unpushed tags too) |
 | `pruneBranches` | `bool` | `false` | Delete merged local branches |
-| `pruneWorktrees` | `bool` | `false` | Delete worktree directories merged into the mainline or idle for 3+ days, that are not in use |
+| `pruneWorktrees` | `bool` | `false` | Delete safe stale Git worktrees and jj workspaces (see [Worktree pruning](#worktree-pruning)) |
 | `protectedBranches` | `[str]` | `[]` | Branches to never delete; also protects worktrees checked out to them |
 | `credentialHelpers` | `bool` | `false` | Let fetch and lfs prune use configured credential helpers |
 

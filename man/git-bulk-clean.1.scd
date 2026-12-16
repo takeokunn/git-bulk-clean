@@ -40,11 +40,11 @@ user or by untrusted automation.
 	cycles. Send SIGINT or SIGTERM to stop (see SIGNALS).
 
 *--dry-run*
-	Print repository-changing Git commands without running them. Read-only
+	Print repository-changing commands without running them. Read-only
 	detection commands still run to validate repositories and determine bare
-	status, mainline branches, stale worktrees, and LFS configuration, and
-	process working directories are listed when a worktree is a removal
-	candidate. Each stale worktree that would be removed or kept is printed.
+	status, mainline branches, stale Git worktrees, jj workspaces, and LFS
+	configuration, and process working directories are listed when a worktree
+	is a removal candidate. Each worktree that would be removed or kept is printed.
 	Useful for auditing the maintenance plan before a changing run.
 
 *--list*
@@ -122,19 +122,32 @@ user or by untrusted automation.
 	Only runs on non-bare repositories. Default: _false_.
 
 *MAINTENANCE_PRUNE_WORKTREES*
-	Set to _true_ to delete linked worktree directories whose checked-out
-	commit is merged into the mainline, or whose last commit is more than
-	three days old, once the worktree's _gitdir_, _HEAD_, and _index_
-	admin files are all more than three days old too. The primary worktree
-	is never a candidate. A worktree is kept when it is locked, checked
-	out to a branch listed in _MAINTENANCE_PROTECTED_BRANCHES_, the
-	working directory of a running process of the invoking user (read from _/proc_ on Linux
-	and _/usr/sbin/lsof_ on macOS), or its HEAD is contained in no branch,
-	remote-tracking ref, or tag. When process working directories cannot
-	be listed, no worktree is removed and the repository counts as
-	failed. Each removal is logged with its reason. Never passes
-	_--force_, so a worktree with uncommitted changes is left alone by git
-	itself. Default: _false_.
+	Set to _true_ to discover and delete safe stale Git worktrees and jj
+	workspaces. A Git worktree is considered only when its checked-out
+	commit is merged into the mainline or its last commit is more than
+	three days old. Its _gitdir_, _HEAD_, and _index_ admin files and all
+	real files and directories must be more than three days old, its HEAD
+	must be reachable from a configured remote-tracking ref, its
+	_--untracked-files_/_--ignored_ status must be clean, and it must not
+	be locked, the primary worktree, or checked out to a protected branch
+	or the mainline. A jj workspace is considered only when its pinned
+	operation has a target published in _::remote_bookmarks()_ (or a
+	single empty working-copy commit on a published parent), its admin
+	files and real files are more than three days old, its saved tree
+	matches the real files, and its registration, reverse lookup, and
+	identity agree. The default and main jj workspaces are never
+	candidates, and workspaces outside the configured paths or ghq roots
+	are kept unless nested under their managing repository. Fetch or
+	inspection failures, missing timestamps, locks,
+	visible process working directories (read from _/proc_ on Linux and
+	_/usr/sbin/lsof_ on macOS), conflicts, submodules, unverifiable
+	filter configuration, assume-unchanged or skip-worktree index flags,
+	and unreadable or malformed _git ls-files -v -z_ output hold the target.
+	Git-only removals use
+	_git worktree remove_ without _--force_. jj and Git+jj removals use
+	_jj workspace forget_ once and only delete the directory after the
+	post-forget checks succeed. Failed, unknown, and partial states require
+	manual checking and are logged. Default: _false_.
 
 *MAINTENANCE_PROTECTED_BRANCHES*
 	Comma-separated list of branch names to never delete, even when
@@ -160,7 +173,7 @@ remaining phases and repositories.
 . *git fetch --all --prune* — fetch from all remotes, removing stale remote-tracking branches. Adds _--prune-tags_ when _MAINTENANCE_PRUNE_TAGS=true_. Uses the configured credential helpers only when _MAINTENANCE_CREDENTIAL_HELPERS=true_.
 . *git pack-refs --all* — pack loose reference files into a single packed-refs file.
 . *git worktree prune* — remove stale worktree administrative files. Skipped for bare repositories.
-. *git worktree remove -- <stale>* — delete worktree directories merged into the mainline or idle for three days that are not in use (see _MAINTENANCE_PRUNE_WORKTREES_). Only runs when _MAINTENANCE_PRUNE_WORKTREES=true_.
+. *git worktree remove -- <stale>* or *jj workspace forget <name>* followed by directory removal — delete safe stale Git worktrees and jj workspaces (see _MAINTENANCE_PRUNE_WORKTREES_). Only runs when _MAINTENANCE_PRUNE_WORKTREES=true_.
 . *git reflog expire --expire=<MAINTENANCE_REFLOG_EXPIRE> --all* — expire old reflog entries according to the configured cutoff.
 . *git rerere gc* — clean up stale conflict-resolution records from the rerere cache. Always runs; no-op on repositories that do not use rerere.
 . *git notes prune* — remove note refs whose annotated objects no longer exist. Always runs.
@@ -196,14 +209,17 @@ processes is needed.
 # SECURITY
 
 Maintenance can permanently remove reflog entries, unreachable objects, stale
-worktree metadata, LFS cache objects, local tags when tag pruning is enabled,
-and merged local branches when branch pruning is enabled. Keep independent
-backups of irreplaceable work and inspect both *--list* and *--dry-run* before
-the first changing run.
+worktree metadata, jj workspace registrations, LFS cache objects, local tags
+when tag pruning is enabled, and merged local branches when branch pruning is
+enabled. With _MAINTENANCE_PRUNE_WORKTREES=true_, a removal interrupted after
+_jj workspace forget_ can leave a directory without a registration and require
+manual recovery. Keep independent backups of irreplaceable work and inspect
+both *--list* and *--dry-run* before the first changing run.
 
 Dry-run prevents maintenance commands from changing repositories, but it is
-not a sandbox: Git is still invoked for read-only repository, mainline, worktree,
-and LFS detection, the filesystem is checked for submodule metadata, and repository-local
+not a sandbox: Git and jj are still invoked for read-only repository,
+mainline, worktree, and LFS detection, the filesystem is checked for
+submodule metadata, and repository-local
 configuration may select helper programs. Do not target
 shared, other-user-writable, or otherwise untrusted repositories. With
 _MAINTENANCE_CREDENTIAL_HELPERS=true_, each repository's git config also
