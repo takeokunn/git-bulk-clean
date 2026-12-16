@@ -6,7 +6,7 @@ reports must follow [SECURITY.md](SECURITY.md), not the public issue tracker.
 ## Development environment
 
 The supported development environment is the repository's Nix development
-shell, which provides Rust, Cargo, rustfmt, Clippy, Git, and ghq:
+shell, which provides Rust, Cargo, rustfmt, Clippy, Git, jj, and ghq:
 
 ```sh
 nix develop
@@ -39,6 +39,14 @@ cargo package --allow-dirty
 
 `cargo package --allow-dirty` verifies package assembly without publishing it.
 The project is not currently published on crates.io.
+
+The Git+jj CLI tests require jj 0.48.x because they create a colocated jj
+workspace that must also be a Git worktree; the fixture now fails if that
+Git worktree cannot be created. `flake.lock` pins nixpkgs with jj 0.48.0,
+and `nix flake check` runs the tests with that version. At runtime, jj
+targets are accepted from jj 0.38 and newer, and jj is not invoked when
+`MAINTENANCE_PRUNE_WORKTREES` is off; `--list` and Git-only runs also do not
+require jj.
 
 ## Pull requests
 

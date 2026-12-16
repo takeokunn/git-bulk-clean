@@ -19,7 +19,7 @@
           pkgs = pkgsFor system;
           git-bulk-clean = pkgs.rustPlatform.buildRustPackage {
             pname = "git-bulk-clean";
-            version = "0.7.0";
+            version = "0.8.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
@@ -28,7 +28,7 @@
             # `cargo test` runs in the check phase; the suite shells out to `git`,
             # and clippy/rustfmt gate quality so `nix flake check` is the single
             # entry point for the whole test/lint pipeline.
-            nativeCheckInputs = [ pkgs.git pkgs.clippy pkgs.rustfmt ];
+            nativeCheckInputs = [ pkgs.git pkgs.jujutsu pkgs.clippy pkgs.rustfmt ];
             preCheck = ''
               export HOME=$TMPDIR
               cargo fmt --check
@@ -39,6 +39,7 @@
               wrapProgram $out/bin/git-bulk-clean \
                 --prefix PATH : ${pkgs.lib.makeBinPath [
                   pkgs.git
+                  pkgs.jujutsu
                   pkgs.ghq
                   pkgs.coreutils
                 ]}
@@ -94,6 +95,7 @@
               clippy
               rustfmt
               git
+              jujutsu
               ghq
               nixd
             ];

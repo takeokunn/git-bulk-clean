@@ -6,6 +6,40 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+### Added
+
+- `MAINTENANCE_PRUNE_WORKTREES=true` now also discovers and safely removes
+  stale jj workspaces, including colocated workspaces that are also Git
+  worktrees. A workspace is removed only after a pinned-operation publication
+  check, admin and real-file age checks, a saved-tree comparison, identity
+  and registration validation, a process working-directory check, and a
+  successful `jj workspace forget`. jj is never invoked while the option is
+  off.
+- Worktree pruning now reports a per-target final state (`removed`, `kept`,
+  `failed`, `unknown`, `partial`) and a cycle summary with candidate,
+  management, and keep-reason counts. Dry runs show the planned removals and
+  keeps without changing jj operations, registrations, or files, and split
+  the planned total into `planned_git`, `planned_jj`, and `planned_overlap`.
+
+### Changed
+
+- Git worktree pruning now requires publication evidence from a configured
+  remote-tracking ref, checks all real files and directories (not only admin
+  timestamps) for recent activity, reads status including untracked and
+  ignored entries, and rechecks the target immediately before removal. Fetch
+  failures, missing or future timestamps, ambiguous paths, locks, process
+  working directories, unverifiable filters, and state changes hold removal.
+  Tracked paths must also have only the ordinary `H` tag in
+  `git ls-files -v -z`; assume-unchanged and skip-worktree flags, other
+  tags, malformed output, and unreadable index listings hold the worktree.
+- Removal is split from the per-repository pipeline so Git worktree and jj
+  workspace discovery share one global, deduplicated decision pass. jj and
+  overlapping targets are forgotten at most once, then the directory is
+  removed directly; Git-only targets still use `git worktree remove` without
+  `--force`.
+
 ## [0.7.0] - 2026-10-10
 
 ### Fixed
